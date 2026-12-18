@@ -20,9 +20,8 @@ st.set_page_config(
     page_title="AURA AI",
     page_icon="🌐",
     layout="wide"
-)
 
-MODEL_NAME = "gemini-3.5-flash-lite"
+    model="gemini-3.5-flash-lite"
 
 
 # ==========================================
