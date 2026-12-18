@@ -22,9 +22,7 @@ st.set_page_config(
     layout="wide"
 )
 
-MODEL_CANDIDATES = [model="gemini-3.5-flash-lite"
-]
-
+MODEL_CANDIDATES = ["gemini-3.5-flash-lite"]
 
 # ==========================================
 # DESIGN
