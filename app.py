@@ -20,8 +20,12 @@ st.set_page_config(
     page_title="AURA AI",
     page_icon="🌐",
     layout="wide"
+)
 
-    model="gemini-3.5-flash-lite"
+MODEL_CANDIDATES = [
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite"
+]
 
 
 # ==========================================
@@ -87,7 +91,7 @@ div[data-testid="stMetric"] {
     border-radius: 14px;
 }
 
-.stButton>button {
+.stButton > button {
     border-radius: 12px;
     font-weight: 700;
 }
@@ -100,18 +104,18 @@ div[data-testid="stMetric"] {
 
 
 # ==========================================
-# API CONFIGURATION
+# GEMINI API
 # ==========================================
 
 def get_api_key():
     try:
         key = st.secrets.get("GEMINI_API_KEY", "")
         if key:
-            return key
+            return str(key).strip()
     except Exception:
         pass
 
-    return os.getenv("GEMINI_API_KEY", "")
+    return os.getenv("GEMINI_API_KEY", "").strip()
 
 
 def get_client():
@@ -119,29 +123,52 @@ def get_client():
 
     if not key:
         raise RuntimeError(
-            "Gemini API key is missing. "
-            "Add GEMINI_API_KEY in Streamlit Secrets."
+            "Gemini API key is missing. Add GEMINI_API_KEY "
+            "in Streamlit Secrets."
         )
 
     return genai.Client(api_key=key)
 
 
-def gemini_text(prompt):
+def gemini_generate(contents):
     client = get_client()
+    errors = []
 
-    response = client.models.generate_content(
-        model=MODEL_NAME,
-        contents=prompt
+    for model_name in MODEL_CANDIDATES:
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=contents
+            )
+
+            result = response.text
+
+            if not result:
+                raise RuntimeError(
+                    "Gemini returned an empty response."
+                )
+
+            return result, model_name
+
+        except Exception as error:
+            errors.append(
+                f"{model_name}: {str(error)}"
+            )
+
+    raise RuntimeError(
+        "All configured Gemini models failed.\n\n"
+        + "\n\n".join(errors)
+        + "\n\nCheck API key, model access and quota."
     )
 
-    if not response.text:
-        raise RuntimeError("Gemini returned an empty response.")
 
-    return response.text
+def gemini_text(prompt):
+    result, _ = gemini_generate(prompt)
+    return result
 
 
 # ==========================================
-# JSON EXTRACTION
+# JSON HANDLING
 # ==========================================
 
 def extract_json(text):
@@ -157,10 +184,27 @@ def extract_json(text):
 
     if start < 0 or end <= start:
         raise ValueError(
-            "AI returned an unexpected format. Please try again."
+            "AI returned an invalid JSON response."
         )
 
     return json.loads(cleaned[start:end + 1])
+
+
+def normalize_pack(pack, topic):
+    if not isinstance(pack, dict):
+        raise ValueError("Invalid study pack.")
+
+    pack.setdefault("title", topic)
+    pack.setdefault("summary", "")
+    pack.setdefault("notes", [])
+    pack.setdefault("branches", [])
+    pack.setdefault("quiz", [])
+
+    for key in ["notes", "branches", "quiz"]:
+        if not isinstance(pack[key], list):
+            pack[key] = []
+
+    return pack
 
 
 # ==========================================
@@ -174,6 +218,11 @@ def extract_document(upload):
     if name.endswith(".pdf"):
         reader = PdfReader(BytesIO(data))
 
+        if reader.is_encrypted:
+            raise ValueError(
+                "This PDF is password-protected."
+            )
+
         return "\n".join(
             page.extract_text() or ""
             for page in reader.pages
@@ -182,13 +231,18 @@ def extract_document(upload):
     if name.endswith(".docx"):
         doc = Document(BytesIO(data))
 
-        return "\n".join(
+        paragraphs = [
             paragraph.text
             for paragraph in doc.paragraphs
-        )
+        ]
+
+        return "\n".join(paragraphs)
 
     if name.endswith((".txt", ".md")):
-        return data.decode("utf-8", errors="replace")
+        return data.decode(
+            "utf-8",
+            errors="replace"
+        )
 
     raise ValueError(
         "Use PDF, DOCX, TXT or MD files."
@@ -200,8 +254,6 @@ def extract_document(upload):
 # ==========================================
 
 def eco_analyse(image):
-    client = get_client()
-
     prompt = """
 Inspect this image for household waste sorting.
 
@@ -214,27 +266,28 @@ E-waste, Textile, or General/Uncertain.
 Return ONLY JSON:
 
 {
-"item": "short item name",
-"category": "one category",
-"confidence": "High/Medium/Low",
-"reason": "brief visual reason",
-"guidance": "safe, general sorting guidance",
-"cautions": "uncertainties or local-rule caveat"
+    "item": "short item name",
+    "category": "one category",
+    "confidence": "High/Medium/Low",
+    "reason": "brief visual reason",
+    "guidance": "safe general sorting guidance",
+    "cautions": "uncertainties or local-rule caveat"
 }
 
 Do not identify hazardous chemicals or claim certainty
 when the material cannot be seen clearly.
 """
 
-    response = client.models.generate_content(
-        model=MODEL_NAME,
-        contents=[prompt, image]
+    response_text, model_used = gemini_generate(
+        [prompt, image]
     )
 
-    if not response.text:
-        raise RuntimeError("AI returned an empty image analysis.")
+    result = extract_json(response_text)
 
-    return extract_json(response.text)
+    if not isinstance(result, dict):
+        raise ValueError("Invalid waste analysis.")
+
+    return result, model_used
 
 
 # ==========================================
@@ -247,28 +300,35 @@ def offline_pack(topic, source):
         source or topic
     )
 
-    common = {}
-
-    stop = set("""
+    stop_words = set("""
     this that with from have were will your their there
     which when where what into also than then them they
     these those because while being been each such very
     more most some
     """.split())
 
+    counts = {}
+
     for word in words:
-        if word.lower() not in stop:
-            common[word.lower()] = (
-                common.get(word.lower(), 0) + 1
-            )
+        word = word.lower()
+
+        if word not in stop_words:
+            counts[word] = counts.get(word, 0) + 1
 
     terms = [
         word.title()
         for word, count in sorted(
-            common.items(),
-            key=lambda x: (-x[1], x[0])
+            counts.items(),
+            key=lambda item: (-item[1], item[0])
         )[:5]
-    ] or ["Main ideas", "Definitions", "Examples"]
+    ]
+
+    if not terms:
+        terms = [
+            "Main ideas",
+            "Definitions",
+            "Examples"
+        ]
 
     sentences = [
         sentence.strip()
@@ -280,23 +340,25 @@ def offline_pack(topic, source):
     ]
 
     notes = sentences[:6] or [
-        f"Start by understanding the key ideas in {topic}.",
-        "Learn important definitions and connect them to examples.",
-        "Review the topic and test your understanding."
+        f"Understand the key ideas in {topic}.",
+        "Learn important definitions.",
+        "Connect ideas with examples.",
+        "Review the topic regularly."
     ]
 
     return {
         "title": topic,
         "summary": (
-            f"Starter learning outline for {topic}. "
-            "Connect a Gemini API key for detailed AI explanations."
+            f"Basic learning outline for {topic}. "
+            "Gemini was unavailable, so these are not "
+            "AI-generated detailed notes."
         ),
         "notes": notes,
         "branches": [
             {
                 "title": term,
                 "points": [
-                    f"Review the important ideas related to {term}."
+                    f"Review important ideas about {term}."
                 ]
             }
             for term in terms
@@ -304,8 +366,8 @@ def offline_pack(topic, source):
         "quiz": [
             {
                 "question": (
-                    f"Which is one of the extracted key terms "
-                    f"for {topic}?"
+                    f"Which term was extracted from "
+                    f"the material about {topic}?"
                 ),
                 "options": [
                     terms[0],
@@ -315,7 +377,7 @@ def offline_pack(topic, source):
                 ],
                 "answer": 0,
                 "explanation": (
-                    "This term was extracted from the supplied material."
+                    "This term was extracted from the material."
                 )
             }
         ]
@@ -327,7 +389,6 @@ def offline_pack(topic, source):
 # ==========================================
 
 def create_pack(topic, source, level):
-
     prompt = f"""
 You are an accurate school learning assistant.
 
@@ -338,29 +399,29 @@ Topic: {topic}
 Source material:
 {source[:18000]}
 
-Use the source as the primary authority.
+Use the supplied source as the primary authority.
 Do not invent facts.
 
 Return ONLY valid JSON:
 
 {{
-"title": "title",
-"summary": "2-3 sentence explanation",
-"notes": ["6-8 concise notes"],
-"branches": [
-    {{
-        "title": "branch",
-        "points": ["point 1", "point 2"]
-    }}
-],
-"quiz": [
-    {{
-        "question": "question",
-        "options": ["A", "B", "C", "D"],
-        "answer": 0,
-        "explanation": "brief explanation"
-    }}
-]
+    "title": "title",
+    "summary": "2-3 sentence explanation",
+    "notes": ["6-8 concise notes"],
+    "branches": [
+        {{
+            "title": "branch",
+            "points": ["point 1", "point 2"]
+        }}
+    ],
+    "quiz": [
+        {{
+            "question": "question",
+            "options": ["A", "B", "C", "D"],
+            "answer": 0,
+            "explanation": "brief explanation"
+        }}
+    ]
 }}
 
 Create 4-6 branches and 5 multiple-choice questions.
@@ -368,21 +429,25 @@ The answer must be an integer from 0 to 3.
 """
 
     try:
-        return extract_json(gemini_text(prompt)), "Gemini AI"
+        response, model_used = gemini_generate(prompt)
+
+        pack = extract_json(response)
+        pack = normalize_pack(pack, topic)
+
+        return pack, f"Gemini AI · {model_used}"
 
     except Exception as error:
         return (
             offline_pack(topic, source),
-            f"Basic fallback mode: {error}"
+            "Basic fallback mode. Gemini error: " + str(error)
         )
 
 
 # ==========================================
-# VISUAL MINDMAP
+# VISUAL MIND MAP
 # ==========================================
 
 def mindmap_svg(pack):
-
     branches = pack.get("branches", [])[:6]
 
     height = max(
@@ -405,7 +470,8 @@ def mindmap_svg(pack):
 
     svg.append(
         f'<rect x="280" y="{center_y-42}" '
-        f'width="400" height="84" rx="18" fill="#1c9f91"/>'
+        f'width="400" height="84" rx="18" '
+        f'fill="#1c9f91"/>'
     )
 
     svg.append(
@@ -416,6 +482,8 @@ def mindmap_svg(pack):
     )
 
     for i, branch in enumerate(branches):
+        if not isinstance(branch, dict):
+            continue
 
         y = int(
             (i + 1) * height / (len(branches) + 1)
@@ -428,7 +496,8 @@ def mindmap_svg(pack):
         svg.append(
             f'<path d="M680 {center_y} '
             f'C760 {center_y},700 {y},760 {y}" '
-            f'fill="none" stroke="#6c83bd" stroke-width="3"/>'
+            f'fill="none" stroke="#6c83bd" '
+            f'stroke-width="3"/>'
         )
 
         svg.append(
@@ -450,13 +519,11 @@ def mindmap_svg(pack):
 
 
 # ==========================================
-# SIDEBAR NAVIGATION
+# SIDEBAR
 # ==========================================
 
 with st.sidebar:
-
     st.markdown("## 🌐 AURA AI")
-
     st.caption("DUAL INTELLIGENCE PLATFORM")
 
     page = st.radio(
@@ -470,7 +537,6 @@ with st.sidebar:
     )
 
     st.divider()
-
     st.caption("Professional Edition · Python")
 
     if get_api_key():
@@ -498,8 +564,8 @@ if page == "Overview":
 
         <p>
             Smarter waste sorting meets smarter learning.
-            Explore computer-vision-assisted waste analysis
-            and AI-powered study tools in one responsive application.
+            Explore AI-assisted waste analysis and
+            AI-powered study tools in one application.
         </p>
     </div>
     """, unsafe_allow_html=True)
@@ -512,8 +578,8 @@ if page == "Overview":
             <div class="eyebrow">01 · ENVIRONMENT</div>
             <h2>♻️ EcoVision AI</h2>
             <p>
-                Upload a waste photo and receive an AI estimate
-                of its category, visual reasoning and sorting guidance.
+                Upload a waste photo and receive an estimate
+                of its category and sorting guidance.
             </p>
         </div>
         """, unsafe_allow_html=True)
@@ -524,7 +590,7 @@ if page == "Overview":
             <div class="eyebrow">02 · EDUCATION</div>
             <h2>🧠 MindMap AI</h2>
             <p>
-                Turn a topic or study document into concise notes,
+                Turn a topic or study document into notes,
                 a visual mind map and practice questions.
             </p>
         </div>
@@ -540,7 +606,7 @@ if page == "Overview":
 
     st.info(
         "Select a module from the sidebar. "
-        "On Android, tap the ☰ menu to open navigation."
+        "On Android, tap ☰ to open navigation."
     )
 
 
@@ -567,6 +633,13 @@ elif page == "EcoVision AI":
         try:
             image = Image.open(upload).convert("RGB")
 
+            signature = upload.name + str(upload.size)
+
+            if st.session_state.get("eco_signature") != signature:
+                st.session_state.pop("eco_result", None)
+                st.session_state.pop("eco_model", None)
+                st.session_state["eco_signature"] = signature
+
             left, right = st.columns([1, 1])
 
             with left:
@@ -584,19 +657,26 @@ elif page == "EcoVision AI":
                     use_container_width=True
                 ):
 
-                    with st.spinner("Analysing image with AI…"):
+                    with st.spinner("Analysing image with AI..."):
 
                         try:
-                            st.session_state.eco_result = (
-                                eco_analyse(image)
-                            )
+                            result, model_used = eco_analyse(image)
+
+                            st.session_state.eco_result = result
+                            st.session_state.eco_model = model_used
 
                         except Exception as error:
+                            st.session_state.pop("eco_result", None)
                             st.error(str(error))
 
                 result = st.session_state.get("eco_result")
 
                 if result:
+
+                    st.success(
+                        "Analysis completed · "
+                        + st.session_state.get("eco_model", "")
+                    )
 
                     st.subheader(
                         result.get("item", "Detected item")
@@ -683,12 +763,10 @@ elif page == "MindMap AI":
 
             if topic.strip():
 
-                with st.spinner(
-                    "Creating your learning pack…"
-                ):
+                with st.spinner("Creating learning pack..."):
 
                     pack, status = create_pack(
-                        topic,
+                        topic.strip(),
                         text,
                         level
                     )
@@ -734,7 +812,6 @@ elif page == "MindMap AI":
                     extracted = extract_document(file)
 
                     if len(extracted.strip()) < 50:
-
                         st.warning(
                             "Not enough selectable text found. "
                             "Scanned PDFs may need OCR first."
@@ -742,12 +819,10 @@ elif page == "MindMap AI":
 
                     else:
 
-                        with st.spinner(
-                            "Reading your document…"
-                        ):
+                        with st.spinner("Reading your document..."):
 
                             pack, status = create_pack(
-                                doc_topic or file.name,
+                                doc_topic.strip() or file.name,
                                 extracted,
                                 doc_level
                             )
@@ -761,7 +836,7 @@ elif page == "MindMap AI":
             else:
                 st.warning("Upload a document first.")
 
-    # DISPLAY GENERATED PACK
+    # DISPLAY STUDY PACK
 
     pack = st.session_state.get("pack")
 
@@ -769,9 +844,12 @@ elif page == "MindMap AI":
 
         st.divider()
 
-        st.caption(
-            st.session_state.get("pack_status", "")
-        )
+        status = st.session_state.get("pack_status", "")
+
+        if status.startswith("Basic fallback mode"):
+            st.warning(status)
+        else:
+            st.success(status)
 
         st.header(
             pack.get("title", "Study Pack")
@@ -794,16 +872,14 @@ elif page == "MindMap AI":
             svg,
             height=max(
                 440,
-                140 + len(
-                    pack.get("branches", [])[:6]
-                ) * 75
+                140 + len(pack.get("branches", [])[:6]) * 75
             ),
             scrolling=True
         )
 
         st.download_button(
             "Download mind map SVG",
-            svg.encode(),
+            svg.encode("utf-8"),
             file_name="aura_mindmap.svg",
             mime="image/svg+xml"
         )
@@ -814,57 +890,62 @@ elif page == "MindMap AI":
             + pack.get("summary", "")
             + "\n\n"
             + "\n".join(
-                "• " + note
+                "• " + str(note)
                 for note in pack.get("notes", [])
             )
         )
 
         st.download_button(
             "Download notes TXT",
-            notes_text.encode(),
+            notes_text.encode("utf-8"),
             file_name="aura_study_notes.txt",
             mime="text/plain"
         )
 
         st.subheader("Knowledge check")
 
-        for i, question in enumerate(
-            pack.get("quiz", [])
-        ):
+        for i, question in enumerate(pack.get("quiz", [])):
+
+            if not isinstance(question, dict):
+                continue
 
             st.markdown(
-                f"**{i+1}. {question.get('question', '')}**"
+                f"**{i + 1}. {question.get('question', '')}**"
             )
 
             options = question.get("options", [])
 
-            if options:
+            if not isinstance(options, list) or not options:
+                continue
 
-                choice = st.radio(
-                    "Answer",
-                    options,
-                    key=f"quiz_{i}",
-                    label_visibility="collapsed"
-                )
+            choice = st.radio(
+                "Answer",
+                options,
+                key=f"quiz_{i}",
+                label_visibility="collapsed"
+            )
 
-                if st.button(
-                    "Check",
-                    key=f"check_{i}"
-                ):
+            if st.button("Check", key=f"check_{i}"):
 
-                    index = options.index(choice)
+                try:
+                    correct_answer = int(question.get("answer", -1))
+                except (TypeError, ValueError):
+                    correct_answer = -1
 
-                    if index == question.get("answer"):
-                        st.success("Correct!")
+                selected_index = options.index(choice)
 
-                    else:
-                        st.info(
-                            "Try again. "
-                            + question.get("explanation", "")
-                        )
+                if selected_index == correct_answer:
+                    st.success("Correct!")
+                    st.info(
+                        question.get("explanation", "")
+                    )
+                else:
+                    st.info(
+                        "Try again. "
+                        + str(question.get("explanation", ""))
+                    )
 
     else:
-
         st.info(
             "Enter a topic or upload study material to get started."
         )
@@ -886,11 +967,11 @@ else:
     st.subheader("AI technology")
 
     st.markdown("""
-    - **EcoVision:** Gemini multimodal AI interprets uploaded
-      images and explains likely waste categories.
+    - **EcoVision:** Gemini multimodal AI analyses uploaded
+      images and estimates waste categories.
 
     - **MindMap:** Gemini generates structured study content,
-      quizzes and a visual SVG mind map.
+      quizzes and visual SVG mind maps.
 
     - **Document reading:** PyPDF and python-docx extract
       text from supported study files.
