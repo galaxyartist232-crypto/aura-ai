@@ -1,6 +1,6 @@
 import os
-import json
 import re
+import json
 import html
 from io import BytesIO
 
@@ -104,7 +104,7 @@ div[data-testid="stMetric"] {
 
 
 # ==========================================
-# GEMINI API
+# GEMINI API CONFIGURATION
 # ==========================================
 
 def get_api_key():
@@ -119,15 +119,15 @@ def get_api_key():
 
 
 def get_client():
-    key = get_api_key()
+    api_key = get_api_key()
 
-    if not key:
+    if not api_key:
         raise RuntimeError(
             "Gemini API key is missing. Add GEMINI_API_KEY "
-            "in Streamlit Secrets."
+            "to your Streamlit Secrets."
         )
 
-    return genai.Client(api_key=key)
+    return genai.Client(api_key=api_key)
 
 
 def gemini_generate(contents):
@@ -141,14 +141,12 @@ def gemini_generate(contents):
                 contents=contents
             )
 
-            result = response.text
-
-            if not result:
+            if not response.text:
                 raise RuntimeError(
                     "Gemini returned an empty response."
                 )
 
-            return result, model_name
+            return response.text, model_name
 
         except Exception as error:
             errors.append(
@@ -156,35 +154,32 @@ def gemini_generate(contents):
             )
 
     raise RuntimeError(
-        "All configured Gemini models failed.\n\n"
+        "Gemini could not generate a response with "
+        "the configured models.\n\n"
         + "\n\n".join(errors)
-        + "\n\nCheck API key, model access and quota."
+        + "\n\nCheck your API key, model access and quota."
     )
 
 
-def gemini_text(prompt):
-    result, _ = gemini_generate(prompt)
-    return result
-
-
 # ==========================================
-# JSON HANDLING
+# JSON EXTRACTION
 # ==========================================
 
-def extract_json(text):
+def extract_json(response_text):
     cleaned = re.sub(
         r"^```(?:json)?\s*|\s*```$",
         "",
-        text.strip(),
+        response_text.strip(),
         flags=re.I
     )
 
     start = cleaned.find("{")
     end = cleaned.rfind("}")
 
-    if start < 0 or end <= start:
+    if start == -1 or end == -1 or end <= start:
         raise ValueError(
-            "AI returned an invalid JSON response."
+            "The AI returned an invalid JSON response. "
+            "Please try again."
         )
 
     return json.loads(cleaned[start:end + 1])
@@ -192,7 +187,7 @@ def extract_json(text):
 
 def normalize_pack(pack, topic):
     if not isinstance(pack, dict):
-        raise ValueError("Invalid study pack.")
+        raise ValueError("Invalid study pack received.")
 
     pack.setdefault("title", topic)
     pack.setdefault("summary", "")
@@ -213,9 +208,9 @@ def normalize_pack(pack, topic):
 
 def extract_document(upload):
     data = upload.getvalue()
-    name = upload.name.lower()
+    filename = upload.name.lower()
 
-    if name.endswith(".pdf"):
+    if filename.endswith(".pdf"):
         reader = PdfReader(BytesIO(data))
 
         if reader.is_encrypted:
@@ -228,24 +223,22 @@ def extract_document(upload):
             for page in reader.pages
         )
 
-    if name.endswith(".docx"):
-        doc = Document(BytesIO(data))
+    if filename.endswith(".docx"):
+        document = Document(BytesIO(data))
 
-        paragraphs = [
+        return "\n".join(
             paragraph.text
-            for paragraph in doc.paragraphs
-        ]
+            for paragraph in document.paragraphs
+        )
 
-        return "\n".join(paragraphs)
-
-    if name.endswith((".txt", ".md")):
+    if filename.endswith((".txt", ".md")):
         return data.decode(
             "utf-8",
             errors="replace"
         )
 
     raise ValueError(
-        "Use PDF, DOCX, TXT or MD files."
+        "Please upload a PDF, DOCX, TXT or MD file."
     )
 
 
@@ -253,7 +246,7 @@ def extract_document(upload):
 # ECOVISION AI
 # ==========================================
 
-def eco_analyse(image):
+def eco_analyse(uploaded_image):
     prompt = """
 Inspect this image for household waste sorting.
 
@@ -263,7 +256,7 @@ one best-fit category:
 Paper/Cardboard, Plastic, Glass, Metal, Organic,
 E-waste, Textile, or General/Uncertain.
 
-Return ONLY JSON:
+Return ONLY valid JSON in this format:
 
 {
     "item": "short item name",
@@ -274,18 +267,19 @@ Return ONLY JSON:
     "cautions": "uncertainties or local-rule caveat"
 }
 
-Do not identify hazardous chemicals or claim certainty
-when the material cannot be seen clearly.
+Do not identify hazardous chemicals.
+Do not claim certainty when the material cannot be
+seen clearly.
 """
 
     response_text, model_used = gemini_generate(
-        [prompt, image]
+        [prompt, uploaded_image]
     )
 
     result = extract_json(response_text)
 
     if not isinstance(result, dict):
-        raise ValueError("Invalid waste analysis.")
+        raise ValueError("Invalid image analysis response.")
 
     return result, model_used
 
@@ -304,7 +298,7 @@ def offline_pack(topic, source):
     this that with from have were will your their there
     which when where what into also than then them they
     these those because while being been each such very
-    more most some
+    more most some about after before under over between
     """.split())
 
     counts = {}
@@ -341,7 +335,7 @@ def offline_pack(topic, source):
 
     notes = sentences[:6] or [
         f"Understand the key ideas in {topic}.",
-        "Learn important definitions.",
+        "Learn the important definitions.",
         "Connect ideas with examples.",
         "Review the topic regularly."
     ]
@@ -350,15 +344,15 @@ def offline_pack(topic, source):
         "title": topic,
         "summary": (
             f"Basic learning outline for {topic}. "
-            "Gemini was unavailable, so these are not "
-            "AI-generated detailed notes."
+            "Gemini was unavailable, so these are "
+            "basic extracted notes, not AI-generated explanations."
         ),
         "notes": notes,
         "branches": [
             {
                 "title": term,
                 "points": [
-                    f"Review important ideas about {term}."
+                    f"Review important ideas related to {term}."
                 ]
             }
             for term in terms
@@ -377,7 +371,7 @@ def offline_pack(topic, source):
                 ],
                 "answer": 0,
                 "explanation": (
-                    "This term was extracted from the material."
+                    "This term was extracted from the supplied material."
                 )
             }
         ]
@@ -401,37 +395,51 @@ Source material:
 
 Use the supplied source as the primary authority.
 Do not invent facts.
+Use simple language suitable for the learning level.
 
 Return ONLY valid JSON:
 
 {{
     "title": "title",
     "summary": "2-3 sentence explanation",
-    "notes": ["6-8 concise notes"],
+    "notes": [
+        "concise note 1",
+        "concise note 2"
+    ],
     "branches": [
         {{
-            "title": "branch",
-            "points": ["point 1", "point 2"]
+            "title": "branch title",
+            "points": [
+                "point 1",
+                "point 2"
+            ]
         }}
     ],
     "quiz": [
         {{
             "question": "question",
-            "options": ["A", "B", "C", "D"],
+            "options": [
+                "Option A",
+                "Option B",
+                "Option C",
+                "Option D"
+            ],
             "answer": 0,
             "explanation": "brief explanation"
         }}
     ]
 }}
 
-Create 4-6 branches and 5 multiple-choice questions.
+Create 4-6 mind map branches.
+Create 5 multiple-choice questions.
+Each question must have exactly 4 options.
 The answer must be an integer from 0 to 3.
 """
 
     try:
-        response, model_used = gemini_generate(prompt)
+        response_text, model_used = gemini_generate(prompt)
 
-        pack = extract_json(response)
+        pack = extract_json(response_text)
         pack = normalize_pack(pack, topic)
 
         return pack, f"Gemini AI · {model_used}"
@@ -469,24 +477,24 @@ def mindmap_svg(pack):
     )
 
     svg.append(
-        f'<rect x="280" y="{center_y-42}" '
+        f'<rect x="280" y="{center_y - 42}" '
         f'width="400" height="84" rx="18" '
         f'fill="#1c9f91"/>'
     )
 
     svg.append(
-        f'<text x="480" y="{center_y+8}" '
+        f'<text x="480" y="{center_y + 8}" '
         f'fill="#071c28" text-anchor="middle" '
         f'font-size="24" font-family="Arial" '
         f'font-weight="bold">{title}</text>'
     )
 
-    for i, branch in enumerate(branches):
+    for index, branch in enumerate(branches):
         if not isinstance(branch, dict):
             continue
 
         y = int(
-            (i + 1) * height / (len(branches) + 1)
+            (index + 1) * height / (len(branches) + 1)
         )
 
         label = html.escape(
@@ -501,13 +509,13 @@ def mindmap_svg(pack):
         )
 
         svg.append(
-            f'<rect x="750" y="{y-24}" '
+            f'<rect x="750" y="{y - 24}" '
             f'width="220" height="48" rx="12" '
             f'fill="#1b2c4c" stroke="#6c83bd"/>'
         )
 
         svg.append(
-            f'<text x="860" y="{y+6}" '
+            f'<text x="860" y="{y + 6}" '
             f'text-anchor="middle" fill="#f0f5ff" '
             f'font-size="16" font-family="Arial">'
             f'{label}</text>'
@@ -519,7 +527,7 @@ def mindmap_svg(pack):
 
 
 # ==========================================
-# SIDEBAR
+# SIDEBAR NAVIGATION
 # ==========================================
 
 with st.sidebar:
@@ -546,7 +554,7 @@ with st.sidebar:
 
 
 # ==========================================
-# OVERVIEW
+# OVERVIEW PAGE
 # ==========================================
 
 if page == "Overview":
@@ -579,7 +587,7 @@ if page == "Overview":
             <h2>♻️ EcoVision AI</h2>
             <p>
                 Upload a waste photo and receive an estimate
-                of its category and sorting guidance.
+                of its category, visual reasoning and sorting guidance.
             </p>
         </div>
         """, unsafe_allow_html=True)
@@ -598,11 +606,11 @@ if page == "Overview":
 
     st.write("")
 
-    c1, c2, c3 = st.columns(3)
+    col_a, col_b, col_c = st.columns(3)
 
-    c1.metric("AI modules", "02")
-    c2.metric("Device support", "Mobile + PC")
-    c3.metric("Core language", "Python")
+    col_a.metric("AI modules", "02")
+    col_b.metric("Device support", "Mobile + PC")
+    col_c.metric("Core language", "Python")
 
     st.info(
         "Select a module from the sidebar. "
@@ -611,7 +619,7 @@ if page == "Overview":
 
 
 # ==========================================
-# ECOVISION PAGE
+# ECOVISION AI PAGE
 # ==========================================
 
 elif page == "EcoVision AI":
@@ -625,7 +633,8 @@ elif page == "EcoVision AI":
 
     upload = st.file_uploader(
         "Choose an image",
-        type=["jpg", "jpeg", "png", "webp"]
+        type=["jpg", "jpeg", "png", "webp"],
+        key="eco_upload"
     )
 
     if upload:
@@ -716,7 +725,7 @@ elif page == "EcoVision AI":
 
 
 # ==========================================
-# MINDMAP PAGE
+# MINDMAP AI PAGE
 # ==========================================
 
 elif page == "MindMap AI":
@@ -758,12 +767,12 @@ elif page == "MindMap AI":
         if st.button(
             "Generate learning pack",
             type="primary",
-            key="topic"
+            key="topic_button"
         ):
 
             if topic.strip():
 
-                with st.spinner("Creating learning pack..."):
+                with st.spinner("Creating your learning pack..."):
 
                     pack, status = create_pack(
                         topic.strip(),
@@ -781,7 +790,8 @@ elif page == "MindMap AI":
 
         file = st.file_uploader(
             "Upload PDF, DOCX, TXT or MD",
-            type=["pdf", "docx", "txt", "md"]
+            type=["pdf", "docx", "txt", "md"],
+            key="study_upload"
         )
 
         doc_topic = st.text_input(
@@ -803,7 +813,7 @@ elif page == "MindMap AI":
         if st.button(
             "Read and generate",
             type="primary",
-            key="doc"
+            key="doc_button"
         ):
 
             if file:
@@ -812,6 +822,7 @@ elif page == "MindMap AI":
                     extracted = extract_document(file)
 
                     if len(extracted.strip()) < 50:
+
                         st.warning(
                             "Not enough selectable text found. "
                             "Scanned PDFs may need OCR first."
@@ -836,7 +847,9 @@ elif page == "MindMap AI":
             else:
                 st.warning("Upload a document first.")
 
+    # ======================================
     # DISPLAY STUDY PACK
+    # ======================================
 
     pack = st.session_state.get("pack")
 
@@ -844,7 +857,10 @@ elif page == "MindMap AI":
 
         st.divider()
 
-        status = st.session_state.get("pack_status", "")
+        status = st.session_state.get(
+            "pack_status",
+            ""
+        )
 
         if status.startswith("Basic fallback mode"):
             st.warning(status)
@@ -904,31 +920,40 @@ elif page == "MindMap AI":
 
         st.subheader("Knowledge check")
 
-        for i, question in enumerate(pack.get("quiz", [])):
+        for index, question in enumerate(
+            pack.get("quiz", [])
+        ):
 
             if not isinstance(question, dict):
                 continue
 
             st.markdown(
-                f"**{i + 1}. {question.get('question', '')}**"
+                f"**{index + 1}. "
+                f"{question.get('question', '')}**"
             )
 
             options = question.get("options", [])
 
             if not isinstance(options, list) or not options:
+                st.warning("This question has no answer options.")
                 continue
 
             choice = st.radio(
                 "Answer",
                 options,
-                key=f"quiz_{i}",
+                key=f"quiz_answer_{index}",
                 label_visibility="collapsed"
             )
 
-            if st.button("Check", key=f"check_{i}"):
+            if st.button(
+                "Check",
+                key=f"quiz_check_{index}"
+            ):
 
                 try:
-                    correct_answer = int(question.get("answer", -1))
+                    correct_answer = int(
+                        question.get("answer", -1)
+                    )
                 except (TypeError, ValueError):
                     correct_answer = -1
 
@@ -946,6 +971,7 @@ elif page == "MindMap AI":
                     )
 
     else:
+
         st.info(
             "Enter a topic or upload study material to get started."
         )
